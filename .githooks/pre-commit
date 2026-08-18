@@ -1,0 +1,20 @@
+#!/bin/sh
+
+echo "Running Gitleaks secret scan..."
+echo ""
+
+gitleaks git --staged --redact
+
+if [ $? -ne 0 ]; then
+    echo ""
+    echo "========================================"
+    echo "COMMIT BLOCKED"
+    echo "Secrets were detected by Gitleaks."
+    echo "Remove the detected secrets before committing."
+    echo "========================================"
+    exit 1
+fi
+
+echo ""
+echo "Gitleaks scan passed."
+exit 0
