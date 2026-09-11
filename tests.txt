@@ -1,6 +1,6 @@
 # new test
 # Gitleaks test data - intentionally fake
-
+some token
 STRIPE_TEST_TOKEN=sk_test_51H6fxxxxxxxxxxxxxxxxxxxxxxxx
 SLACK_TEST_TOKEN=xoxb-123456789012-123456789012-abcdefghijklmnopqrstuvwx
 
