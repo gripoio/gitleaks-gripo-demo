@@ -4,48 +4,166 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
 jobs:
   gitleaks-scan:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Scan PR via GripoFlow and enforce result
+      - name: Trigger GripoFlow Gitleaks Scan
         env:
           GRIPOFLOW_WEBHOOK_URL: ${{ secrets.GRIPOFLOW_WEBHOOK_URL }}
-        run: |
-          PAYLOAD=$(cat <<EOF
-          {
-            "repository": {
-              "clone_url": "${{ github.event.repository.clone_url }}",
-              "full_name": "${{ github.repository }}"
-            },
-            "pull_request": {
-              "number": ${{ github.event.pull_request.number }},
-              "head_sha": "${{ github.event.pull_request.head.sha }}",
-              "head_ref": "${{ github.event.pull_request.head.ref }}",
-              "base_ref": "${{ github.event.pull_request.base.ref }}"
-            }
-          }
-          EOF
-          )
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "$GRIPOFLOW_WEBHOOK_URL" \
+        run: |
+          set -e
+
+          echo "========================================"
+          echo "Starting GripoFlow Gitleaks PR Gate"
+          echo "========================================"
+
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          REPO_FULL_NAME="${{ github.repository }}"
+
+          echo "PR: $PR_NUMBER"
+          echo "HEAD SHA: $HEAD_SHA"
+          echo "Repository: $REPO_FULL_NAME"
+
+          if [ -z "$GRIPOFLOW_WEBHOOK_URL" ]; then
+            echo "::error::GRIPOFLOW_WEBHOOK_URL is not configured."
+            exit 1
+          fi
+
+          if [ -z "$CF_ACCESS_CLIENT_ID" ]; then
+            echo "::error::CF_ACCESS_CLIENT_ID is not configured."
+            exit 1
+          fi
+
+          if [ -z "$CF_ACCESS_CLIENT_SECRET" ]; then
+            echo "::error::CF_ACCESS_CLIENT_SECRET is not configured."
+            exit 1
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg clone_url "${{ github.event.repository.clone_url }}" \
+            --arg full_name "$REPO_FULL_NAME" \
+            --arg sha "$HEAD_SHA" \
+            --arg head_ref "${{ github.event.pull_request.head.ref }}" \
+            --arg base_ref "${{ github.event.pull_request.base.ref }}" \
+            --argjson number "$PR_NUMBER" \
+            '{
+              repository: {
+                clone_url: $clone_url,
+                full_name: $full_name
+              },
+              pull_request: {
+                number: $number,
+                head_sha: $sha,
+                head_ref: $head_ref,
+                base_ref: $base_ref
+              }
+            }')
+
+          echo ""
+          echo "Sending PR data to GripoFlow..."
+
+          RESPONSE=$(curl -sS \
+            --connect-timeout 15 \
+            --max-time 60 \
+            -w "\n%{http_code}" \
+            -X POST "$GRIPOFLOW_WEBHOOK_URL" \
             -H "Content-Type: application/json" \
+            -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
             -d "$PAYLOAD")
 
           HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
           BODY=$(echo "$RESPONSE" | sed '$d')
 
-          echo "GripoFlow response ($HTTP_CODE):"
+          echo "GripoFlow HTTP status: $HTTP_CODE"
+          echo "GripoFlow response:"
           echo "$BODY"
 
-          STATUS=$(echo "$BODY" | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed 's/.*:[[:space:]]*"//; s/"$//')
-
-          if [ "$STATUS" = "failure" ]; then
-            echo "::error::Gitleaks detected secrets in this PR. Merge blocked."
-            exit 1
-          elif [ "$STATUS" != "success" ]; then
-            echo "::error::Unexpected or missing response from GripoFlow — treating as failure."
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::GripoFlow webhook returned HTTP $HTTP_CODE."
             exit 1
           fi
 
-          echo "No secrets detected. PR clear to merge."
+          echo ""
+          echo "========================================"
+          echo "GripoFlow workflow triggered."
+          echo "Waiting for GripoFlow security result..."
+          echo "========================================"
+
+          MAX_ATTEMPTS=60
+          SLEEP_SECONDS=5
+
+          for ATTEMPT in $(seq 1 $MAX_ATTEMPTS); do
+
+            echo ""
+            echo "Checking GitHub status..."
+            echo "Attempt $ATTEMPT/$MAX_ATTEMPTS"
+
+            STATUS_JSON=$(gh api \
+              "/repos/$REPO_FULL_NAME/commits/$HEAD_SHA/status" \
+              --jq '.statuses')
+
+            GRIPO_STATUS=$(echo "$STATUS_JSON" | jq -r '
+              map(select(.context == "GripoFlow / Gitleaks"))
+              | sort_by(.created_at)
+              | last
+              | .state // empty
+            ')
+
+            DESCRIPTION=$(echo "$STATUS_JSON" | jq -r '
+              map(select(.context == "GripoFlow / Gitleaks"))
+              | sort_by(.created_at)
+              | last
+              | .description // empty
+            ')
+
+            echo "GripoFlow status: ${GRIPO_STATUS:-pending}"
+            echo "Description: ${DESCRIPTION:-Waiting for GripoFlow}"
+
+            if [ "$GRIPO_STATUS" = "success" ]; then
+              echo ""
+              echo "========================================"
+              echo "SECURITY SCAN PASSED"
+              echo "========================================"
+              echo "GripoFlow Gitleaks scan passed."
+              echo "No secrets detected."
+              exit 0
+            fi
+
+            if [ "$GRIPO_STATUS" = "failure" ]; then
+              echo ""
+              echo "========================================"
+              echo "SECURITY SCAN FAILED"
+              echo "========================================"
+              echo "::error::GripoFlow detected secrets in this PR."
+              echo "::error::$DESCRIPTION"
+              exit 1
+            fi
+
+            if [ "$GRIPO_STATUS" = "error" ]; then
+              echo ""
+              echo "::error::GripoFlow returned an error status."
+              exit 1
+            fi
+
+            sleep "$SLEEP_SECONDS"
+          done
+
+          echo ""
+          echo "========================================"
+          echo "GRIPOFLOW TIMEOUT"
+          echo "========================================"
+          echo "::error::GripoFlow did not report a final security result within the timeout period."
+          exit 1
